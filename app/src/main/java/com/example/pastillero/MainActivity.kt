@@ -1,349 +1,1455 @@
 package com.example.pastillero
 
-// Para el Bluetooth, estado de la app, pantalla y Jetpack Compose
-import android.bluetooth.BluetoothManager
-import android.content.Context
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-// Contenedores y así, columnas lazy, componentes, tamaño de la app
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-// Estética
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Alarm
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExitToApp
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.*
-// Memoria de la pantalla
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-// Botones, ocultar teclado en login, forma del teclado (teclado numerico) y contraseña
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-// Viaje entre pantallas
-import androidx.navigation.NavController
-import androidx.navigation.compose.NavHost
-import androidx.navigation.compose.composable
-import androidx.navigation.compose.rememberNavController
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import com.google.firebase.database.FirebaseDatabase
 
 class MainActivity : ComponentActivity() {
 
-    // El lateinit es para que no crashee la app, así tarda un poquito
-    private lateinit var bluetoothHelper: ControladorBluetooth
     private lateinit var firebaseHelper: FirebaseHelper
 
-    // El Bundle sirve para no perder la info al minimizar, girar la pantalla, etc.
-    // Puede o no ser nulo, como vimos en clases
     override fun onCreate(instanciaGuardada: Bundle?) {
-        // El super permite que el onCreate de Android prepare todito
         super.onCreate(instanciaGuardada)
-
-        // Llenamos esas variables vacías con lo necesario
+        try {
+            FirebaseDatabase.getInstance().setPersistenceEnabled(true)
+        } catch (_: Exception) {
+            // Ya activado en este proceso
+        }
+        NotificacionHelper.crearCanal(this)
         firebaseHelper = FirebaseHelper()
-        val gestorBluetooth = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        bluetoothHelper = ControladorBluetooth(gestorBluetooth.adapter)
 
-        // Lienzo
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    Navegacion(bluetoothHelper, firebaseHelper)
+                    PastilleroApp(firebaseHelper)
                 }
             }
         }
     }
 }
 
-// --- NAVEGACIÓN ---
 @Composable
-// Recibe todop lo necesario
-fun Navegacion(bluetoothHelper: ControladorBluetooth, firebaseHelper: FirebaseHelper) {
-    val controlNavegacion = rememberNavController()
+fun PastilleroApp(firebaseHelper: FirebaseHelper) {
+    var verificandoSesion by remember { mutableStateOf(true) }
+    var usuarioActual by remember { mutableStateOf<UsuarioPerfil?>(null) }
 
-    // AQUI el sistema se prepara e indica que la navegacion comienza en el login
-    NavHost(navController = controlNavegacion, startDestination = "login") {
-        // Se definen las rutas
-        composable("login") { LoginPantalla(controlNavegacion, firebaseHelper) }
+    // Sesión persistente: entra directo si el usuario ya había iniciado sesión
+    LaunchedEffect(Unit) {
+        firebaseHelper.verificarSesionActiva { perfil ->
+            usuarioActual = perfil
+            verificandoSesion = false
+        }
+    }
 
-        // Recibe el rol como parámetro (admin o usuario), es decir puede variar
-        // El backStackEntry (o NavBackStackEntry) es para saber donde está exactamente
-        composable("main/{rol}") { backStackEntry ->
-            val rolUsuario = backStackEntry.arguments?.getString("rol") ?: "usuario" // Aqui le asigno el usuario en caso de que falle o es nulo
-            MainScreen(controlNavegacion, bluetoothHelper, firebaseHelper, rolUsuario)
+    when {
+        verificandoSesion -> {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                CircularProgressIndicator()
+                Spacer(modifier = Modifier.height(14.dp))
+                Text("Verificando sesión...", style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        usuarioActual == null -> {
+            LoginPantalla(
+                firebaseHelper = firebaseHelper,
+                onLoginExitoso = { perfil -> usuarioActual = perfil }
+            )
+        }
+        else -> {
+            MainScreen(
+                firebaseHelper = firebaseHelper,
+                usuario = usuarioActual!!,
+                onCerrarSesion = {
+                    firebaseHelper.guardarLog("Sesión cerrada: ${usuarioActual?.nombre}")
+                    firebaseHelper.cerrarSesion()
+                    usuarioActual = null
+                }
+            )
         }
     }
 }
 
-// --- Pantalla 1: Login ---
+// =========================================================================
+// PANTALLA 1: LOGIN FLEXIBLE + BLOQUEO PERSISTENTE + PRIMER ADMINISTRADOR
+// =========================================================================
 @Composable
-fun LoginPantalla(navController: NavController, firebaseHelper: FirebaseHelper) {
-    // Aquí apliqué el "by" para no usar el ".value" tdo el rato, por comodidad (y recomendación)
-    var userText by remember { mutableStateOf("") }
+fun LoginPantalla(
+    firebaseHelper: FirebaseHelper,
+    onLoginExitoso: (UsuarioPerfil) -> Unit
+) {
+    var identificadorText by remember { mutableStateOf("") }
     var passText by remember { mutableStateOf("") }
-    var intentos by remember { mutableStateOf(0) }
-    var isBlocked by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf("") }
+    var infoMsg by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
+    var mostrarDialogoRecuperar by remember { mutableStateOf(false) }
 
-    // Para el teclado
+    // Parte en true para no parpadear el botón mientras Firebase responde
+    var adminConfigurado by remember { mutableStateOf(true) }
+    var mostrarDialogoPrimerAdmin by remember { mutableStateOf(false) }
+
     val gestorTeclado = LocalFocusManager.current
 
-    // EL CONTENIDO VISUAL
+    DisposableEffect(Unit) {
+        val listener = firebaseHelper.escucharAdminConfigurado { configurado ->
+            adminConfigurado = configurado
+        }
+        onDispose {
+            firebaseHelper.dejarDeEscucharAdminConfigurado(listener)
+        }
+    }
+
     Column(
-        modifier = Modifier.padding(20.dp).fillMaxSize(),
+        modifier = Modifier
+            .padding(24.dp)
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.Center
     ) {
-        Text("Pastillero IoT", style = MaterialTheme.typography.headlineMedium)
-        Spacer(modifier = Modifier.height(30.dp))
+        Text("Pastillero IoT", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+        Text(
+            "Ingresa con tu usuario corto o correo electrónico",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(28.dp))
 
         OutlinedTextField(
-            value = userText,
-            onValueChange = { userText = it },
-            label = { Text("Usuario") },
+            value = identificadorText,
+            onValueChange = { identificadorText = it },
+            label = { Text("Usuario o correo electrónico") },
+            placeholder = { Text("Ej: donjuan o admin@correo.cl") },
             modifier = Modifier.fillMaxWidth(),
-            enabled = !isBlocked && !isLoading, // Esto es una de las medidas de seguridad que apliqué
+            enabled = !isLoading,
             singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Text,
+                imeAction = ImeAction.Next
+            ),
             keyboardActions = KeyboardActions(
-                onNext = { gestorTeclado.moveFocus(androidx.compose.ui.focus.FocusDirection.Next) }
+                onNext = { gestorTeclado.moveFocus(FocusDirection.Next) }
             )
         )
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
         OutlinedTextField(
             value = passText,
             onValueChange = { passText = it },
             label = { Text("Contraseña") },
-            visualTransformation = PasswordVisualTransformation(), // Puntitos en la contraseña
+            visualTransformation = PasswordVisualTransformation(),
             modifier = Modifier.fillMaxWidth(),
-            enabled = !isBlocked && !isLoading,
+            enabled = !isLoading,
             singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Password,
+                imeAction = ImeAction.Done
+            ),
             keyboardActions = KeyboardActions(
                 onDone = { gestorTeclado.clearFocus() }
             )
         )
 
         if (errorMsg.isNotEmpty()) {
-            Text(errorMsg, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp))
+            Text(
+                text = errorMsg,
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(top = 10.dp)
+            )
+        }
+
+        if (infoMsg.isNotEmpty()) {
+            Text(
+                text = infoMsg,
+                color = MaterialTheme.colorScheme.primary,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(top = 10.dp)
+            )
         }
 
         Spacer(modifier = Modifier.height(20.dp))
 
-        // El botón de "entrar", tiene mucha seguridad para cumplir con los requerimientos
         Button(
             onClick = {
                 gestorTeclado.clearFocus()
                 isLoading = true
-                errorMsg = "Conectando..."
+                errorMsg = ""
+                infoMsg = ""
 
-                // Aqui se conecta con el archivo de FirebaseHelper, recibiendo el usuario y contraseña
-                firebaseHelper.login(userText, passText) { rol ->
+                firebaseHelper.login(identificadorText, passText) { perfil, error ->
                     isLoading = false
-
-                    // Si el rol (con ayuda del callback) NO está vacío
-                    if (rol.isNotEmpty()) {
-                        firebaseHelper.guardarLog("Login exitoso: $userText")
-                        navController.navigate("main/$rol") {
-                            popUpTo("login") { inclusive = true } // Mata el login para no volver con "Atrás"
-                        }
+                    if (perfil != null) {
+                        firebaseHelper.guardarLog("Login exitoso: ${perfil.nombre} (${perfil.rol})")
+                        onLoginExitoso(perfil)
                     } else {
-                        intentos++
-                        firebaseHelper.guardarLog("Login fallido ($intentos/3): $userText")
-                        if (intentos >= 3) {
-                            isBlocked = true
-                            errorMsg = "Sistema bloqueado (máx intentos)."
-                        } else {
-                            errorMsg = "Credenciales incorrectas. Intentos: $intentos/3"
-                        }
+                        errorMsg = error
                     }
                 }
             },
-            modifier = Modifier.fillMaxWidth(),
-            enabled = !isBlocked && !isLoading // Aquí se activa el bloqueo
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp),
+            enabled = !isLoading
         ) {
-            Text(if (isLoading) "Verificando" else "Entrar") // El isLoading ayuda a que no se aprete de nuevo
+            Text(if (isLoading) "Verificando..." else "Iniciar Sesión")
         }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        TextButton(
+            onClick = { mostrarDialogoRecuperar = true },
+            enabled = !isLoading,
+            modifier = Modifier.align(Alignment.CenterHorizontally)
+        ) {
+            Text("¿Olvidaste tu contraseña?")
+        }
+
+        if (!adminConfigurado) {
+            Spacer(modifier = Modifier.height(20.dp))
+            HorizontalDivider()
+            Spacer(modifier = Modifier.height(16.dp))
+            Text(
+                text = "Primer encendido del pastillero",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.align(Alignment.CenterHorizontally)
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = { mostrarDialogoPrimerAdmin = true },
+                enabled = !isLoading,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Filled.Person, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Configurar Pastillero (Crear Admin)")
+            }
+        }
+    }
+
+    // Diálogo de recuperación de contraseña
+    if (mostrarDialogoRecuperar) {
+        var idRecup by remember { mutableStateOf(identificadorText) }
+        var enviando by remember { mutableStateOf(false) }
+        var errorRecup by remember { mutableStateOf("") }
+
+        AlertDialog(
+            onDismissRequest = { if (!enviando) mostrarDialogoRecuperar = false },
+            title = { Text("Recuperar contraseña") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Ingresa tu usuario corto o correo registrado. Enviaremos un enlace oficial para crear una contraseña nueva.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedTextField(
+                        value = idRecup,
+                        onValueChange = { idRecup = it },
+                        label = { Text("Usuario o correo") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (errorRecup.isNotEmpty()) {
+                        Text(errorRecup, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !enviando,
+                    onClick = {
+                        enviando = true
+                        errorRecup = ""
+                        firebaseHelper.enviarRecuperacionClave(idRecup) { ok, msg ->
+                            enviando = false
+                            if (ok) {
+                                infoMsg = msg
+                                errorMsg = ""
+                                mostrarDialogoRecuperar = false
+                            } else {
+                                errorRecup = msg
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (enviando) "Enviando..." else "Enviar enlace")
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !enviando, onClick = { mostrarDialogoRecuperar = false }) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
+
+    // Diálogo de configuración inicial: registro único del primer Administrador
+    if (mostrarDialogoPrimerAdmin) {
+        var nombreAdmin by remember { mutableStateOf("") }
+        var emailAdmin by remember { mutableStateOf("") }
+        var passAdmin by remember { mutableStateOf("") }
+        var passConfirm by remember { mutableStateOf("") }
+        var errorAdmin by remember { mutableStateOf("") }
+        var registrando by remember { mutableStateOf(false) }
+
+        AlertDialog(
+            onDismissRequest = { if (!registrando) mostrarDialogoPrimerAdmin = false },
+            title = { Text("Configurar Administrador") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        "Crea la cuenta principal de este pastillero. Una vez registrada, esta opción se deshabilitará por seguridad.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedTextField(
+                        value = nombreAdmin,
+                        onValueChange = { nombreAdmin = it },
+                        label = { Text("Nombre completo") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = emailAdmin,
+                        onValueChange = { emailAdmin = it },
+                        label = { Text("Correo electrónico real") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = passAdmin,
+                        onValueChange = { passAdmin = it },
+                        label = { Text("Contraseña (mín. 6 caracteres)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = passConfirm,
+                        onValueChange = { passConfirm = it },
+                        label = { Text("Confirmar contraseña") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (errorAdmin.isNotEmpty()) {
+                        Text(errorAdmin, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !registrando,
+                    onClick = {
+                        if (passAdmin != passConfirm) {
+                            errorAdmin = "Las contraseñas no coinciden."
+                            return@Button
+                        }
+                        registrando = true
+                        errorAdmin = ""
+                        firebaseHelper.registrarPrimerAdmin(nombreAdmin, emailAdmin, passAdmin) { perfil, err ->
+                            registrando = false
+                            if (perfil != null) {
+                                mostrarDialogoPrimerAdmin = false
+                                onLoginExitoso(perfil)
+                            } else {
+                                errorAdmin = err
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (registrando) "Configurando..." else "Crear Admin")
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !registrando, onClick = { mostrarDialogoPrimerAdmin = false }) {
+                    Text("Cancelar")
+                }
+            }
+        )
     }
 }
 
-// --- Pantalla 2: Contenedor con navbar (abajo)
+// =========================================================================
+// PANTALLA 2: CONTENEDOR PRINCIPAL + VIGILANCIA GLOBAL + MODO OFFLINE
+// =========================================================================
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(
-    navController: NavController,
-    bluetoothHelper: ControladorBluetooth,
     firebaseHelper: FirebaseHelper,
-    rol: String
+    usuario: UsuarioPerfil,
+    onCerrarSesion: () -> Unit
 ) {
-    // Esta variable cambia según el número que se asigna al presionar los botones mediante OnClick
-    var tabSeleccionada by remember { mutableStateOf(0) }
+    val context = LocalContext.current
+    val esAdmin = usuario.rol == "admin"
 
-    // Usé scaffold por recomendación, para aplicar el Material Design
+    var tabSeleccionada by remember { mutableStateOf(0) }
+    var dispositivo by remember { mutableStateOf(EstadoDispositivo()) }
+    var listaUsuarios by remember { mutableStateOf(listOf<UsuarioPerfil>()) }
+    var mapaBloqueos by remember { mutableStateOf(mapOf<String, Long>()) }
+    var listaAlarmas by remember { mutableStateOf(listOf<AlarmaItem>()) }
+    var estaConectado by remember { mutableStateOf(true) }
+
+    // Pedir permiso de notificaciones en Android 13+ solo al administrador
+    val permisoNotifLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { }
+
+    LaunchedEffect(esAdmin) {
+        if (esAdmin && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permisoNotifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    // Escuchar conexión, /dispositivo, /alarmas, /usuarios y /login_seguridad
+    DisposableEffect(Unit) {
+        val connListener = firebaseHelper.escucharConexion { conectado -> estaConectado = conectado }
+        val dispListener = firebaseHelper.escucharDispositivo { nuevo -> dispositivo = nuevo }
+        val alarmListener = firebaseHelper.escucharAlarmas { nuevas -> listaAlarmas = nuevas }
+        val usersListener = if (esAdmin) {
+            firebaseHelper.escucharUsuarios { nuevos -> listaUsuarios = nuevos }
+        } else null
+        val bloqueosListener = if (esAdmin) {
+            firebaseHelper.escucharBloqueos { mapa -> mapaBloqueos = mapa }
+        } else null
+
+        onDispose {
+            firebaseHelper.dejarDeEscucharConexion(connListener)
+            firebaseHelper.dejarDeEscucharDispositivo(dispListener)
+            firebaseHelper.dejarDeEscucharAlarmas(alarmListener)
+            if (usersListener != null) {
+                firebaseHelper.dejarDeEscucharUsuarios(usersListener)
+            }
+            if (bloqueosListener != null) {
+                firebaseHelper.dejarDeEscucharBloqueos(bloqueosListener)
+            }
+        }
+    }
+
+    // Dispara notificación nativa al administrador cada vez que alertaCritica cambia a true
+    LaunchedEffect(dispositivo.alertaCritica, esAdmin) {
+        if (esAdmin && dispositivo.alertaCritica) {
+            NotificacionHelper.mostrarAlertaCritica(
+                context = context,
+                medicamento = dispositivo.medicamentoActual.ifEmpty { "Medicamento programado" },
+                detalle = dispositivo.ultimoEvento
+            )
+        }
+    }
+
     Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text("Pastillero IoT", style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            text = "${usuario.nombre} (${if (esAdmin) "Administrador" else "Paciente"})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onCerrarSesion) {
+                        Icon(Icons.Filled.ExitToApp, contentDescription = "Cerrar sesión")
+                    }
+                }
+            )
+        },
         bottomBar = {
             NavigationBar {
                 NavigationBarItem(
-                    icon = { Icon(Icons.Filled.Home, contentDescription = "Home") },
+                    icon = { Icon(Icons.Filled.Home, contentDescription = "Control") },
                     label = { Text("Control") },
                     selected = tabSeleccionada == 0,
                     onClick = { tabSeleccionada = 0 }
                 )
-
-                // Solo muestra el historial si es el admin
-                if (rol == "admin") {
+                NavigationBarItem(
+                    icon = { Icon(Icons.Filled.Alarm, contentDescription = "Alarmas") },
+                    label = { Text("Alarmas") },
+                    selected = tabSeleccionada == 1,
+                    onClick = { tabSeleccionada = 1 }
+                )
+                if (esAdmin) {
                     NavigationBarItem(
-                        icon = { Icon(Icons.Filled.List, contentDescription = "Logs") },
+                        icon = { Icon(Icons.Filled.Person, contentDescription = "Pacientes") },
+                        label = { Text("Pacientes") },
+                        selected = tabSeleccionada == 2,
+                        onClick = { tabSeleccionada = 2 }
+                    )
+                    NavigationBarItem(
+                        icon = { Icon(Icons.Filled.List, contentDescription = "Historial") },
                         label = { Text("Historial") },
-                        selected = tabSeleccionada == 1,
-                        onClick = { tabSeleccionada = 1 }
+                        selected = tabSeleccionada == 3,
+                        onClick = { tabSeleccionada = 3 }
                     )
                 }
-
-                NavigationBarItem(
-                    icon = { Icon(Icons.Filled.ExitToApp, contentDescription = "Salir") },
-                    label = { Text("Salir") },
-                    selected = false,
-                    onClick = {
-                        firebaseHelper.guardarLog("Sesión cerrada")
-                        navController.navigate("login") { popUpTo(0) } // Así no puede volver luego de cerrar sesión
+            }
+        }
+    ) { paddingValues ->
+        Column(
+            modifier = Modifier
+                .padding(paddingValues)
+                .fillMaxSize()
+        ) {
+            if (!estaConectado) {
+                Surface(
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Filled.Warning,
+                            contentDescription = "Modo offline",
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "Sin conexión: modo offline activo. Los cambios se guardan localmente y se sincronizarán al volver internet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
                     }
+                }
+            }
+
+            Box(modifier = Modifier.weight(1f)) {
+                when (tabSeleccionada) {
+                    0 -> ControlView(firebaseHelper, dispositivo, usuario, esAdmin)
+                    1 -> AlarmasView(firebaseHelper, listaAlarmas, listaUsuarios, usuario, esAdmin)
+                    2 -> if (esAdmin) PacientesView(firebaseHelper, listaUsuarios, mapaBloqueos)
+                    3 -> if (esAdmin) LogsView(firebaseHelper)
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// VISTA 1: PANEL DE CONTROL + ALERTA CRÍTICA + GUÍA WI-FI
+// =========================================================================
+@Composable
+fun ControlView(
+    firebaseHelper: FirebaseHelper,
+    dispositivo: EstadoDispositivo,
+    usuario: UsuarioPerfil,
+    esAdmin: Boolean
+) {
+    val context = LocalContext.current
+    var mostrarDialogoWifi by remember { mutableStateOf(false) }
+    var medicamentoPrueba by remember { mutableStateOf("Losartan") }
+    var aviso by remember { mutableStateOf("") }
+
+    val comandoPendiente = dispositivo.comando.isNotEmpty()
+
+    Column(
+        modifier = Modifier
+            .padding(20.dp)
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+    ) {
+        if (dispositivo.alertaCritica) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.error)
+            ) {
+                Row(
+                    modifier = Modifier.padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Filled.Warning,
+                        contentDescription = "Alerta crítica",
+                        tint = MaterialTheme.colorScheme.onError,
+                        modifier = Modifier.size(32.dp)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column {
+                        Text(
+                            "¡ALERTA CRÍTICA!",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onError
+                        )
+                        Text(
+                            "El paciente no ha confirmado su dosis (${dispositivo.medicamentoActual.ifEmpty { "Medicamento" }}).",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onError
+                        )
+                    }
+                }
+            }
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(
+                containerColor = if (dispositivo.alarmaActiva) {
+                    MaterialTheme.colorScheme.errorContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceVariant
+                }
+            )
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    text = if (dispositivo.alarmaActiva) "ALARMA SONANDO" else "Pastillero en línea",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = if (dispositivo.alarmaActiva) {
+                        MaterialTheme.colorScheme.onErrorContainer
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    }
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text("Estado: ${dispositivo.estado}", style = MaterialTheme.typography.bodyLarge)
+                if (dispositivo.medicamentoActual.isNotEmpty()) {
+                    Text(
+                        "Medicamento activo: ${dispositivo.medicamentoActual}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    "Último evento: ${dispositivo.ultimoEvento}",
+                    style = MaterialTheme.typography.bodySmall
                 )
             }
         }
-        // Esto es necesario con el scaffold, obligatoriamente.
-        // Sirve para adaptar el contenido al tamaño del navbar.
-    ) { paddingValues ->
-        Box(modifier = Modifier.padding(paddingValues)) {
-            if (tabSeleccionada == 0) {
-                ControlView(bluetoothHelper, firebaseHelper)
-            } else {
-                LogsView(firebaseHelper)
+
+        if (comandoPendiente) {
+            Spacer(modifier = Modifier.height(12.dp))
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            Text(
+                "Enviando comando al ESP32 (${dispositivo.comando})...",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(20.dp))
+
+        Button(
+            onClick = {
+                aviso = ""
+                firebaseHelper.enviarComando("CONFIRM") { ok ->
+                    if (ok) {
+                        firebaseHelper.guardarLog("Confirmación enviada desde app por ${usuario.nombre}")
+                        aviso = "Confirmación enviada al pastillero."
+                    } else {
+                        aviso = "Error al enviar confirmación."
+                    }
+                }
+            },
+            enabled = !comandoPendiente,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(60.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (dispositivo.alarmaActiva) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.primary
+                }
+            )
+        ) {
+            Text(
+                text = if (dispositivo.alarmaActiva) "APAGAR ALARMA / CONFIRMAR TOMA" else "CONFIRMAR TOMA",
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        if (aviso.isNotEmpty()) {
+            Text(
+                aviso,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+        }
+
+        if (esAdmin) {
+            Spacer(modifier = Modifier.height(28.dp))
+            HorizontalDivider()
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Text("Herramientas de Administrador", style = MaterialTheme.typography.titleMedium)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            OutlinedTextField(
+                value = medicamentoPrueba,
+                onValueChange = { medicamentoPrueba = it },
+                label = { Text("Medicamento para prueba manual") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = {
+                    val med = medicamentoPrueba.trim().ifEmpty { "Prueba" }
+                    firebaseHelper.enviarComando("TEST:$med") { ok ->
+                        aviso = if (ok) "Alarma de prueba enviada ($med)." else "Error enviando prueba."
+                    }
+                },
+                enabled = !comandoPendiente,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Disparar Alarma de Prueba")
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            FilledTonalButton(
+                onClick = { mostrarDialogoWifi = true },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Filled.Wifi, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Configurar Wi-Fi del Pastillero")
             }
         }
     }
+
+    if (mostrarDialogoWifi) {
+        AlertDialog(
+            onDismissRequest = { mostrarDialogoWifi = false },
+            title = { Text("Configurar Wi-Fi (WiFiManager)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Sigue estos pasos para cambiar la red Wi-Fi del pastillero:",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text("1. Si el pastillero ya está conectado a otra red, reinicia su Wi-Fi:")
+                    OutlinedButton(
+                        onClick = {
+                            firebaseHelper.enviarComando("RESET_WIFI")
+                            aviso = "Comando RESET_WIFI enviado. Busca la red Pastillero-IoT-Config."
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("1. Activar modo configuración")
+                    }
+
+                    Text("2. Conecta tu celular a la red \"Pastillero-IoT-Config\":")
+                    OutlinedButton(
+                        onClick = {
+                            context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("2. Abrir ajustes de Wi-Fi")
+                    }
+
+                    Text("3. Abre el portal cautivo para elegir tu Wi-Fi y clave:")
+                    Button(
+                        onClick = {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("http://192.168.4.1"))
+                            context.startActivity(intent)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("3. Abrir Portal (192.168.4.1)")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { mostrarDialogoWifi = false }) {
+                    Text("Cerrar")
+                }
+            }
+        )
+    }
 }
 
-// --- Vistas internas (CONTROL Y LOGS) ---
+// =========================================================================
+// VISTA 2: GRUPOS DE ALARMAS (CRUD ADMIN / LECTURA FILTRADA PACIENTE)
+// =========================================================================
 @Composable
-fun ControlView(bluetoothHelper: ControladorBluetooth, firebaseHelper: FirebaseHelper) {
-    var btMsg by remember { mutableStateOf("Esperando datos...") }
-    var macAddress by remember { mutableStateOf("00:00:00:00:00:00") }
-    var horasInput by remember { mutableStateOf("") }
+fun AlarmasView(
+    firebaseHelper: FirebaseHelper,
+    listaAlarmas: List<AlarmaItem>,
+    listaUsuarios: List<UsuarioPerfil>,
+    usuario: UsuarioPerfil,
+    esAdmin: Boolean
+) {
+    var mostrarDialogo by remember { mutableStateOf(false) }
+    var alarmaAEditar by remember { mutableStateOf<AlarmaItem?>(null) }
 
-    // Aquí declaramos el scope para las corrutinas
-    // SIRVE MUCHO, así la app no se congela ni da fallos mientras esperamos el Bluetooth, por ejemplo
-    val coroutineScope = rememberCoroutineScope()
-
-    // Esto es para no abrir conexiones tdo el rato
-    // El unit indica que solo se ejecuta esa vez y ya
-    LaunchedEffect(Unit) {
-        bluetoothHelper.escucharArduino { dato -> btMsg = dato }
+    val alarmasVisibles = if (esAdmin) {
+        listaAlarmas
+    } else {
+        listaAlarmas.filter { it.pacienteUid == usuario.uid || it.pacienteUid.isEmpty() }
     }
 
-    Column(modifier = Modifier.padding(20.dp)) {
-        Text("Panel de Control", style = MaterialTheme.typography.headlineMedium)
-        Spacer(modifier = Modifier.height(10.dp))
+    val pacientesActivos = listaUsuarios.filter { it.rol != "admin" && it.activo }
 
-        OutlinedTextField(
-            value = macAddress,
-            onValueChange = { macAddress = it },
-            label = { Text("MAC Address del Arduino") },
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        Button(
-            onClick = {
-                // La corrutina manda la conexión al fondo para que no se pegue la app
-                coroutineScope.launch(Dispatchers.IO) {
-                    bluetoothHelper.conectarArduino(macAddress)
+    Scaffold(
+        floatingActionButton = {
+            if (esAdmin) {
+                FloatingActionButton(
+                    onClick = {
+                        alarmaAEditar = null
+                        mostrarDialogo = true
+                    }
+                ) {
+                    Icon(Icons.Filled.Add, contentDescription = "Nueva alarma")
                 }
-            },
-            modifier = Modifier.padding(top = 8.dp)
-        ) {
-            Text("Conectar Bluetooth")
+            }
         }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .padding(innerPadding)
+                .padding(horizontal = 20.dp, vertical = 12.dp)
+                .fillMaxSize()
+        ) {
+            Text(
+                text = if (esAdmin) "Grupos de Alarmas" else "Mis Alarmas Asignadas",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(modifier = Modifier.height(12.dp))
 
-        Spacer(modifier = Modifier.height(15.dp))
-        Text("Status Arduino:", style = MaterialTheme.typography.titleMedium)
-        // Aquí el botón de arriba cambia de color de manera reactiva
-        Text(btMsg, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.primary)
+            if (alarmasVisibles.isEmpty()) {
+                Text(
+                    text = if (esAdmin) "No hay alarmas creadas. Toca + para agregar una." else "No tienes alarmas asignadas todavía.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    items(alarmasVisibles, key = { it.id }) { alarma ->
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(14.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            alarma.medicamento,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        val repeticion = if (alarma.cadaHoras > 0) {
+                                            "Desde ${alarma.horaInicio} • cada ${alarma.cadaHoras} h"
+                                        } else {
+                                            "Diaria a las ${alarma.horaInicio}"
+                                        }
+                                        Text(repeticion, style = MaterialTheme.typography.bodyMedium)
+                                        Text(
+                                            "Paciente: ${alarma.pacienteNombre}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
 
-        Spacer(modifier = Modifier.height(15.dp))
+                                    if (esAdmin) {
+                                        Switch(
+                                            checked = alarma.activa,
+                                            onCheckedChange = { nuevoEstado ->
+                                                firebaseHelper.cambiarEstadoAlarma(alarma.id, nuevoEstado)
+                                            }
+                                        )
+                                    } else {
+                                        Text(
+                                            text = if (alarma.activa) "Activa" else "Pausada",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (alarma.activa) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
 
-        // Aquí indico que el teclado sea numérico y protección contra letras u otros carácteres
-        OutlinedTextField(
-            value = horasInput,
-            onValueChange = { if (it.all { char -> char.isDigit() }) horasInput = it },
-            label = { Text("Intervalo en horas (Ej: 4)") },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
-        )
-
-        Button(
-            onClick = {
-                // Si el input de horas NO está vacío (el que se ingresó antes)
-                if (horasInput.isNotEmpty()) {
-                    // Tira el número por Bluetooth
-                    bluetoothHelper.mandarInstruccion(horasInput)
-                    firebaseHelper.guardarLog("Frecuencia actualizada: cada $horasInput horas")
-                    horasInput = ""
+                                if (esAdmin) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+                                        TextButton(onClick = {
+                                            alarmaAEditar = alarma
+                                            mostrarDialogo = true
+                                        }) {
+                                            Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Editar")
+                                        }
+                                        TextButton(
+                                            onClick = { firebaseHelper.eliminarAlarma(alarma) },
+                                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                                        ) {
+                                            Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Eliminar")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Enviar Horario")
+            }
         }
+    }
 
-        Spacer(modifier = Modifier.height(10.dp))
-
-        Button(
-            onClick = {
-                // Por ahora, el Arduino está configurado para que con el comando "P", la alarma se apague
-                // Por lo mismo se indicó lo mismo en este caso
-                bluetoothHelper.mandarInstruccion("P")
-                firebaseHelper.guardarLog("Paciente confirmó la toma de medicamentos")
-            },
-            modifier = Modifier.fillMaxWidth().height(60.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary)
-        ) {
-            Text("CONFIRMAR TOMA")
-        }
+    if (mostrarDialogo) {
+        DialogoAlarma(
+            alarmaInicial = alarmaAEditar,
+            pacientes = pacientesActivos,
+            onDismiss = { mostrarDialogo = false },
+            onGuardar = { alarmaNueva ->
+                firebaseHelper.guardarAlarma(alarmaNueva) {
+                    mostrarDialogo = false
+                }
+            }
+        )
     }
 }
 
+@Composable
+fun DialogoAlarma(
+    alarmaInicial: AlarmaItem?,
+    pacientes: List<UsuarioPerfil>,
+    onDismiss: () -> Unit,
+    onGuardar: (AlarmaItem) -> Unit
+) {
+    val partesHora = (alarmaInicial?.horaInicio ?: "08:00").split(":")
+    var medicamento by remember { mutableStateOf(alarmaInicial?.medicamento ?: "") }
+    var horaTxt by remember { mutableStateOf(partesHora.getOrNull(0) ?: "08") }
+    var minTxt by remember { mutableStateOf(partesHora.getOrNull(1) ?: "00") }
+    var cadaHorasTxt by remember { mutableStateOf((alarmaInicial?.cadaHoras ?: 8).toString()) }
+    var activa by remember { mutableStateOf(alarmaInicial?.activa ?: true) }
+
+    var pacienteUid by remember { mutableStateOf(alarmaInicial?.pacienteUid ?: "") }
+    var pacienteNombre by remember { mutableStateOf(alarmaInicial?.pacienteNombre ?: "General") }
+    var expandirMenu by remember { mutableStateOf(false) }
+    var errorForm by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (alarmaInicial == null) "Nueva Alarma" else "Editar Alarma") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = medicamento,
+                    onValueChange = { medicamento = it },
+                    label = { Text("Medicamento (Ej: Omeprazol)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = horaTxt,
+                        onValueChange = { if (it.length <= 2 && it.all { c -> c.isDigit() }) horaTxt = it },
+                        label = { Text("Hora (0-23)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = minTxt,
+                        onValueChange = { if (it.length <= 2 && it.all { c -> c.isDigit() }) minTxt = it },
+                        label = { Text("Min (0-59)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                OutlinedTextField(
+                    value = cadaHorasTxt,
+                    onValueChange = { if (it.length <= 2 && it.all { c -> c.isDigit() }) cadaHorasTxt = it },
+                    label = { Text("Repetir cada X horas (0 = 1 vez/día)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Box {
+                    OutlinedButton(
+                        onClick = { expandirMenu = true },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Paciente: $pacienteNombre")
+                    }
+                    DropdownMenu(
+                        expanded = expandirMenu,
+                        onDismissRequest = { expandirMenu = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("General (todos)") },
+                            onClick = {
+                                pacienteUid = ""
+                                pacienteNombre = "General"
+                                expandirMenu = false
+                            }
+                        )
+                        pacientes.forEach { pac ->
+                            DropdownMenuItem(
+                                text = {
+                                    val etiqueta = if (pac.usuario.isNotBlank()) "${pac.nombre} (${pac.usuario})" else pac.nombre
+                                    Text(etiqueta)
+                                },
+                                onClick = {
+                                    pacienteUid = pac.uid
+                                    pacienteNombre = pac.nombre
+                                    expandirMenu = false
+                                }
+                            )
+                        }
+                    }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = activa, onCheckedChange = { activa = it })
+                    Text("Alarma activa")
+                }
+
+                if (errorForm.isNotEmpty()) {
+                    Text(errorForm, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                val h = horaTxt.toIntOrNull()
+                val m = minTxt.toIntOrNull()
+                val cadaH = cadaHorasTxt.toIntOrNull() ?: 0
+
+                if (medicamento.trim().isEmpty()) {
+                    errorForm = "Ingresa el nombre del medicamento."
+                } else if (h == null || h !in 0..23 || m == null || m !in 0..59) {
+                    errorForm = "Hora inválida (usa formato 24h, ej: 10 y 30)."
+                } else if (cadaH < 0 || cadaH > 24) {
+                    errorForm = "Repetición debe estar entre 0 y 24 horas."
+                } else {
+                    val horaFormateada = "%02d:%02d".format(h, m)
+                    onGuardar(
+                        AlarmaItem(
+                            id = alarmaInicial?.id ?: "",
+                            medicamento = medicamento.trim(),
+                            horaInicio = horaFormateada,
+                            cadaHoras = cadaH,
+                            activa = activa,
+                            pacienteUid = pacienteUid,
+                            pacienteNombre = pacienteNombre
+                        )
+                    )
+                }
+            }) {
+                Text("Guardar")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancelar") }
+        }
+    )
+}
+
+// =========================================================================
+// VISTA 3: CRUD DE PACIENTES + DESBLOQUEO + RECUPERACIÓN DE CLAVE
+// =========================================================================
+@Composable
+fun PacientesView(
+    firebaseHelper: FirebaseHelper,
+    listaUsuarios: List<UsuarioPerfil>,
+    mapaBloqueos: Map<String, Long>
+) {
+    val context = LocalContext.current
+    var mostrarCrear by remember { mutableStateOf(false) }
+    var usuarioAEditar by remember { mutableStateOf<UsuarioPerfil?>(null) }
+    var mensajeEstado by remember { mutableStateOf("") }
+
+    val ahora = System.currentTimeMillis()
+
+    Scaffold(
+        floatingActionButton = {
+            FloatingActionButton(onClick = { mostrarCrear = true }) {
+                Icon(Icons.Filled.Add, contentDescription = "Crear paciente")
+            }
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .padding(innerPadding)
+                .padding(horizontal = 20.dp, vertical = 12.dp)
+                .fillMaxSize()
+        ) {
+            Text(
+                "Gestión de Cuentas",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold
+            )
+            if (mensajeEstado.isNotEmpty()) {
+                Text(
+                    mensajeEstado,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(listaUsuarios, key = { it.uid }) { usr ->
+                    val hashEmail = CryptoHelper.sha256(usr.email)
+                    val bloqueadoHasta = mapaBloqueos[hashEmail] ?: 0L
+                    val estaBloqueado = bloqueadoHasta > ahora
+
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (estaBloqueado) {
+                                MaterialTheme.colorScheme.errorContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            }
+                        )
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        usr.nombre,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    if (usr.usuario.isNotBlank()) {
+                                        Text(
+                                            "Usuario de acceso: ${usr.usuario}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    Text(usr.email, style = MaterialTheme.typography.bodySmall)
+                                    Text(
+                                        text = "${usr.rol.uppercase()} • ${if (usr.activo) "Activo" else "Desactivado"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (usr.activo) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                                    )
+                                }
+
+                                if (usr.rol != "admin") {
+                                    IconButton(onClick = { usuarioAEditar = usr }) {
+                                        Icon(Icons.Filled.Edit, contentDescription = "Editar paciente")
+                                    }
+                                }
+                            }
+
+                            if (estaBloqueado) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            Icons.Filled.Lock,
+                                            contentDescription = "Bloqueado",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            "BLOQUEADO (3 intentos)",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                    Button(
+                                        onClick = {
+                                            firebaseHelper.desbloquearCuenta(usr) { ok ->
+                                                mensajeEstado = if (ok) {
+                                                    "Cuenta de ${usr.nombre} desbloqueada."
+                                                } else {
+                                                    "No se pudo desbloquear."
+                                                }
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                    ) {
+                                        Text("Desbloquear")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Diálogo para crear nueva cuenta de paciente (Opción B)
+    if (mostrarCrear) {
+        var nombre by remember { mutableStateOf("") }
+        var usuarioCorto by remember { mutableStateOf("") }
+        var email by remember { mutableStateOf("") }
+        var pass by remember { mutableStateOf("") }
+        var errorCrear by remember { mutableStateOf("") }
+        var guardando by remember { mutableStateOf(false) }
+
+        AlertDialog(
+            onDismissRequest = { if (!guardando) mostrarCrear = false },
+            title = { Text("Crear Cuenta de Paciente") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedTextField(
+                        value = nombre,
+                        onValueChange = { nombre = it },
+                        label = { Text("Nombre completo") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = usuarioCorto,
+                        onValueChange = { usuarioCorto = it.replace(" ", "") },
+                        label = { Text("Usuario corto (sin @, ej: donjuan)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = email,
+                        onValueChange = { email = it },
+                        label = { Text("Correo real (para recuperar clave)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = pass,
+                        onValueChange = { pass = it },
+                        label = { Text("Contraseña (mín. 6 caracteres)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (errorCrear.isNotEmpty()) {
+                        Text(errorCrear, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !guardando,
+                    onClick = {
+                        guardando = true
+                        errorCrear = ""
+                        firebaseHelper.crearPaciente(context, nombre, usuarioCorto, email, pass) { ok, msg ->
+                            guardando = false
+                            if (ok) {
+                                mensajeEstado = msg
+                                mostrarCrear = false
+                            } else {
+                                errorCrear = msg
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (guardando) "Creando..." else "Crear")
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !guardando, onClick = { mostrarCrear = false }) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
+
+    // Diálogo para editar paciente, desbloquear o enviar enlace de recuperación
+    usuarioAEditar?.let { usr ->
+        var nombreEdit by remember { mutableStateOf(usr.nombre) }
+        var activoEdit by remember { mutableStateOf(usr.activo) }
+        val hashEmail = CryptoHelper.sha256(usr.email)
+        val estaBloqueado = (mapaBloqueos[hashEmail] ?: 0L) > System.currentTimeMillis()
+
+        AlertDialog(
+            onDismissRequest = { usuarioAEditar = null },
+            title = { Text("Editar Paciente") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (usr.usuario.isNotBlank()) {
+                        Text(
+                            "Usuario corto: ${usr.usuario}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Text(usr.email, style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(
+                        value = nombreEdit,
+                        onValueChange = { nombreEdit = it },
+                        label = { Text("Nombre") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Switch(checked = activoEdit, onCheckedChange = { activoEdit = it })
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(if (activoEdit) "Cuenta habilitada" else "Cuenta desactivada (sin acceso)")
+                    }
+
+                    HorizontalDivider()
+
+                    OutlinedButton(
+                        onClick = {
+                            firebaseHelper.enviarRecuperacionClave(usr.email) { _, msg ->
+                                mensajeEstado = msg
+                                usuarioAEditar = null
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Enviar enlace para cambiar clave")
+                    }
+
+                    if (estaBloqueado) {
+                        Button(
+                            onClick = {
+                                firebaseHelper.desbloquearCuenta(usr) { ok ->
+                                    mensajeEstado = if (ok) {
+                                        "Cuenta de ${usr.nombre} desbloqueada."
+                                    } else {
+                                        "Error al desbloquear."
+                                    }
+                                    usuarioAEditar = null
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Desbloquear acceso ahora")
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (nombreEdit.isNotBlank()) {
+                        firebaseHelper.actualizarPaciente(usr.uid, nombreEdit, activoEdit) {
+                            mensajeEstado = "Paciente actualizado."
+                            usuarioAEditar = null
+                        }
+                    }
+                }) {
+                    Text("Guardar")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { usuarioAEditar = null }) { Text("Cancelar") }
+            }
+        )
+    }
+}
+
+// =========================================================================
+// VISTA 4: HISTORIAL DEL SISTEMA (SOLO ADMIN)
+// =========================================================================
 @Composable
 fun LogsView(firebaseHelper: FirebaseHelper) {
-    // Se guarda una lista completa para el historial
     var listaLogs by remember { mutableStateOf(listOf<String>()) }
 
-    // Para que se comunique con el firebase solo una vez
-    LaunchedEffect(Unit) {
-        // Aquí se llama la función donde se guardan los logs en la lista y toda la cosa
-        firebaseHelper.escucharLogs { nuevosLogs ->
+    DisposableEffect(Unit) {
+        val listener = firebaseHelper.escucharLogs { nuevosLogs ->
             listaLogs = nuevosLogs
+        }
+        onDispose {
+            firebaseHelper.dejarDeEscucharLogs(listener)
         }
     }
 
-    Column(modifier = Modifier.padding(20.dp)) {
-        Text("Historial del Sistema", style = MaterialTheme.typography.headlineMedium)
+    Column(
+        modifier = Modifier
+            .padding(horizontal = 20.dp, vertical = 12.dp)
+            .fillMaxSize()
+    ) {
+        Text("Historial del Sistema", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Aquí usé el LazyColumn para priorizar el rendimiento, así al scrollear, se destruyen los registros que no se ven
         LazyColumn(modifier = Modifier.fillMaxSize()) {
-            // Parecido a un for para que recorra la lista de registros y los vaya dibujando como cartas
             items(listaLogs) { log ->
-                Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                    Text(log, modifier = Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium)
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                ) {
+                    Text(
+                        text = log,
+                        modifier = Modifier.padding(12.dp),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
                 }
             }
         }
