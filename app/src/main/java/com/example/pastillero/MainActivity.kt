@@ -52,7 +52,6 @@ class MainActivity : ComponentActivity() {
         try {
             FirebaseDatabase.getInstance().setPersistenceEnabled(true)
         } catch (_: Exception) {
-            // Ya activado en este proceso
         }
         NotificacionHelper.crearCanal(this)
         firebaseHelper = FirebaseHelper()
@@ -72,7 +71,6 @@ fun PastilleroApp(firebaseHelper: FirebaseHelper) {
     var verificandoSesion by remember { mutableStateOf(true) }
     var usuarioActual by remember { mutableStateOf<UsuarioPerfil?>(null) }
 
-    // Sesión persistente: entra directo si el usuario ya había iniciado sesión
     LaunchedEffect(Unit) {
         firebaseHelper.verificarSesionActiva { perfil ->
             usuarioActual = perfil
@@ -120,14 +118,17 @@ fun LoginPantalla(
     firebaseHelper: FirebaseHelper,
     onLoginExitoso: (UsuarioPerfil) -> Unit
 ) {
+    val context = LocalContext.current
     var identificadorText by remember { mutableStateOf("") }
     var passText by remember { mutableStateOf("") }
+    var errorIdentificador by remember { mutableStateOf("") }
+    var errorPass by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf("") }
     var infoMsg by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
     var mostrarDialogoRecuperar by remember { mutableStateOf(false) }
+    var estaConectado by remember { mutableStateOf(RedHelper.hayInternet(context)) }
 
-    // Parte en true para no parpadear el botón mientras Firebase responde
     var adminConfigurado by remember { mutableStateOf(true) }
     var mostrarDialogoPrimerAdmin by remember { mutableStateOf(false) }
 
@@ -137,8 +138,12 @@ fun LoginPantalla(
         val listener = firebaseHelper.escucharAdminConfigurado { configurado ->
             adminConfigurado = configurado
         }
+        val connListener = firebaseHelper.escucharConexion { conectado ->
+            estaConectado = conectado
+        }
         onDispose {
             firebaseHelper.dejarDeEscucharAdminConfigurado(listener)
+            firebaseHelper.dejarDeEscucharConexion(connListener)
         }
     }
 
@@ -155,13 +160,49 @@ fun LoginPantalla(
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        Spacer(modifier = Modifier.height(28.dp))
+
+        if (!estaConectado) {
+            Spacer(modifier = Modifier.height(14.dp))
+            Surface(
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Filled.Warning,
+                        contentDescription = "Sin conexión",
+                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        "Sin conexión a internet. Necesitas red para iniciar sesión o recuperar tu cuenta.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
 
         OutlinedTextField(
             value = identificadorText,
-            onValueChange = { identificadorText = it },
+            onValueChange = {
+                identificadorText = it
+                errorIdentificador = ""
+                errorMsg = ""
+            },
             label = { Text("Usuario o correo electrónico") },
             placeholder = { Text("Ej: donjuan o admin@correo.cl") },
+            isError = errorIdentificador.isNotEmpty(),
+            supportingText = if (errorIdentificador.isNotEmpty()) {
+                { Text(errorIdentificador) }
+            } else null,
             modifier = Modifier.fillMaxWidth(),
             enabled = !isLoading,
             singleLine = true,
@@ -174,13 +215,21 @@ fun LoginPantalla(
             )
         )
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
         OutlinedTextField(
             value = passText,
-            onValueChange = { passText = it },
+            onValueChange = {
+                passText = it
+                errorPass = ""
+                errorMsg = ""
+            },
             label = { Text("Contraseña") },
             visualTransformation = PasswordVisualTransformation(),
+            isError = errorPass.isNotEmpty(),
+            supportingText = if (errorPass.isNotEmpty()) {
+                { Text(errorPass) }
+            } else null,
             modifier = Modifier.fillMaxWidth(),
             enabled = !isLoading,
             singleLine = true,
@@ -216,10 +265,20 @@ fun LoginPantalla(
         Button(
             onClick = {
                 gestorTeclado.clearFocus()
-                isLoading = true
                 errorMsg = ""
                 infoMsg = ""
+                errorIdentificador = ValidacionEntrada.validarIdentificador(identificadorText)
+                errorPass = ValidacionEntrada.validarPassword(passText)
 
+                if (errorIdentificador.isNotEmpty() || errorPass.isNotEmpty()) {
+                    return@Button
+                }
+                if (!RedHelper.hayInternet(context)) {
+                    errorMsg = "Sin conexión a internet. Conéctate a una red antes de iniciar sesión."
+                    return@Button
+                }
+
+                isLoading = true
                 firebaseHelper.login(identificadorText, passText) { perfil, error ->
                     isLoading = false
                     if (perfil != null) {
@@ -245,7 +304,7 @@ fun LoginPantalla(
             enabled = !isLoading,
             modifier = Modifier.align(Alignment.CenterHorizontally)
         ) {
-            Text("¿Olvidaste tu contraseña?")
+            Text("¿Olvidaste tu contraseña o cuenta bloqueada?")
         }
 
         if (!adminConfigurado) {
@@ -261,7 +320,7 @@ fun LoginPantalla(
             Spacer(modifier = Modifier.height(8.dp))
             OutlinedButton(
                 onClick = { mostrarDialogoPrimerAdmin = true },
-                enabled = !isLoading,
+                enabled = !isLoading && estaConectado,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Icon(Icons.Filled.Person, contentDescription = null)
@@ -271,7 +330,6 @@ fun LoginPantalla(
         }
     }
 
-    // Diálogo de recuperación de contraseña
     if (mostrarDialogoRecuperar) {
         var idRecup by remember { mutableStateOf(identificadorText) }
         var enviando by remember { mutableStateOf(false) }
@@ -279,17 +337,21 @@ fun LoginPantalla(
 
         AlertDialog(
             onDismissRequest = { if (!enviando) mostrarDialogoRecuperar = false },
-            title = { Text("Recuperar contraseña") },
+            title = { Text("Recuperar o desbloquear cuenta") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "Ingresa tu usuario corto o correo registrado. Enviaremos un enlace oficial para crear una contraseña nueva.",
+                        "Ingresa tu usuario corto o correo registrado. Te enviaremos un enlace oficial para crear una contraseña nueva y desbloquear el acceso.",
                         style = MaterialTheme.typography.bodySmall
                     )
                     OutlinedTextField(
                         value = idRecup,
-                        onValueChange = { idRecup = it },
+                        onValueChange = {
+                            idRecup = it
+                            errorRecup = ""
+                        },
                         label = { Text("Usuario o correo") },
+                        isError = errorRecup.isNotEmpty(),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -302,6 +364,15 @@ fun LoginPantalla(
                 Button(
                     enabled = !enviando,
                     onClick = {
+                        val errId = ValidacionEntrada.validarIdentificador(idRecup)
+                        if (errId.isNotEmpty()) {
+                            errorRecup = errId
+                            return@Button
+                        }
+                        if (!RedHelper.hayInternet(context)) {
+                            errorRecup = "Sin conexión a internet. Revisa tu red para enviar el correo."
+                            return@Button
+                        }
                         enviando = true
                         errorRecup = ""
                         firebaseHelper.enviarRecuperacionClave(idRecup) { ok, msg ->
@@ -327,7 +398,6 @@ fun LoginPantalla(
         )
     }
 
-    // Diálogo de configuración inicial: registro único del primer Administrador
     if (mostrarDialogoPrimerAdmin) {
         var nombreAdmin by remember { mutableStateOf("") }
         var emailAdmin by remember { mutableStateOf("") }
@@ -350,14 +420,20 @@ fun LoginPantalla(
                     )
                     OutlinedTextField(
                         value = nombreAdmin,
-                        onValueChange = { nombreAdmin = it },
+                        onValueChange = {
+                            nombreAdmin = it
+                            errorAdmin = ""
+                        },
                         label = { Text("Nombre completo") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = emailAdmin,
-                        onValueChange = { emailAdmin = it },
+                        onValueChange = {
+                            emailAdmin = it
+                            errorAdmin = ""
+                        },
                         label = { Text("Correo electrónico real") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                         singleLine = true,
@@ -365,7 +441,10 @@ fun LoginPantalla(
                     )
                     OutlinedTextField(
                         value = passAdmin,
-                        onValueChange = { passAdmin = it },
+                        onValueChange = {
+                            passAdmin = it
+                            errorAdmin = ""
+                        },
                         label = { Text("Contraseña (mín. 6 caracteres)") },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
@@ -373,7 +452,10 @@ fun LoginPantalla(
                     )
                     OutlinedTextField(
                         value = passConfirm,
-                        onValueChange = { passConfirm = it },
+                        onValueChange = {
+                            passConfirm = it
+                            errorAdmin = ""
+                        },
                         label = { Text("Confirmar contraseña") },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
@@ -388,19 +470,30 @@ fun LoginPantalla(
                 Button(
                     enabled = !registrando,
                     onClick = {
-                        if (passAdmin != passConfirm) {
-                            errorAdmin = "Las contraseñas no coinciden."
+                        val err = ValidacionEntrada.validarNombre(nombreAdmin).ifEmpty {
+                            ValidacionEntrada.validarCorreo(emailAdmin)
+                        }.ifEmpty {
+                            ValidacionEntrada.validarPassword(passAdmin)
+                        }.ifEmpty {
+                            if (passAdmin != passConfirm) "Las contraseñas no coinciden." else ""
+                        }
+                        if (err.isNotEmpty()) {
+                            errorAdmin = err
+                            return@Button
+                        }
+                        if (!RedHelper.hayInternet(context)) {
+                            errorAdmin = "Sin conexión a internet. Conéctate a una red para configurar el pastillero."
                             return@Button
                         }
                         registrando = true
                         errorAdmin = ""
-                        firebaseHelper.registrarPrimerAdmin(nombreAdmin, emailAdmin, passAdmin) { perfil, err ->
+                        firebaseHelper.registrarPrimerAdmin(nombreAdmin, emailAdmin, passAdmin) { perfil, errReg ->
                             registrando = false
                             if (perfil != null) {
                                 mostrarDialogoPrimerAdmin = false
                                 onLoginExitoso(perfil)
                             } else {
-                                errorAdmin = err
+                                errorAdmin = errReg
                             }
                         }
                     }
@@ -433,11 +526,10 @@ fun MainScreen(
     var tabSeleccionada by remember { mutableStateOf(0) }
     var dispositivo by remember { mutableStateOf(EstadoDispositivo()) }
     var listaUsuarios by remember { mutableStateOf(listOf<UsuarioPerfil>()) }
-    var mapaBloqueos by remember { mutableStateOf(mapOf<String, Long>()) }
+    var cuentasBloqueadas by remember { mutableStateOf(setOf<String>()) }
     var listaAlarmas by remember { mutableStateOf(listOf<AlarmaItem>()) }
-    var estaConectado by remember { mutableStateOf(true) }
+    var estaConectado by remember { mutableStateOf(RedHelper.hayInternet(context)) }
 
-    // Pedir permiso de notificaciones en Android 13+ solo al administrador
     val permisoNotifLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { }
@@ -448,7 +540,6 @@ fun MainScreen(
         }
     }
 
-    // Escuchar conexión, /dispositivo, /alarmas, /usuarios y /login_seguridad
     DisposableEffect(Unit) {
         val connListener = firebaseHelper.escucharConexion { conectado -> estaConectado = conectado }
         val dispListener = firebaseHelper.escucharDispositivo { nuevo -> dispositivo = nuevo }
@@ -457,7 +548,7 @@ fun MainScreen(
             firebaseHelper.escucharUsuarios { nuevos -> listaUsuarios = nuevos }
         } else null
         val bloqueosListener = if (esAdmin) {
-            firebaseHelper.escucharBloqueos { mapa -> mapaBloqueos = mapa }
+            firebaseHelper.escucharBloqueos { bloqueadas -> cuentasBloqueadas = bloqueadas }
         } else null
 
         onDispose {
@@ -473,7 +564,6 @@ fun MainScreen(
         }
     }
 
-    // Dispara notificación nativa al administrador cada vez que alertaCritica cambia a true
     LaunchedEffect(dispositivo.alertaCritica, esAdmin) {
         if (esAdmin && dispositivo.alertaCritica) {
             NotificacionHelper.mostrarAlertaCritica(
@@ -567,9 +657,9 @@ fun MainScreen(
 
             Box(modifier = Modifier.weight(1f)) {
                 when (tabSeleccionada) {
-                    0 -> ControlView(firebaseHelper, dispositivo, usuario, esAdmin)
+                    0 -> ControlView(firebaseHelper, dispositivo, usuario, esAdmin, estaConectado)
                     1 -> AlarmasView(firebaseHelper, listaAlarmas, listaUsuarios, usuario, esAdmin)
-                    2 -> if (esAdmin) PacientesView(firebaseHelper, listaUsuarios, mapaBloqueos)
+                    2 -> if (esAdmin) PacientesView(firebaseHelper, listaUsuarios, cuentasBloqueadas, estaConectado)
                     3 -> if (esAdmin) LogsView(firebaseHelper)
                 }
             }
@@ -585,11 +675,13 @@ fun ControlView(
     firebaseHelper: FirebaseHelper,
     dispositivo: EstadoDispositivo,
     usuario: UsuarioPerfil,
-    esAdmin: Boolean
+    esAdmin: Boolean,
+    estaConectado: Boolean
 ) {
     val context = LocalContext.current
     var mostrarDialogoWifi by remember { mutableStateOf(false) }
     var medicamentoPrueba by remember { mutableStateOf("Losartan") }
+    var errorMedPrueba by remember { mutableStateOf("") }
     var aviso by remember { mutableStateOf("") }
 
     val comandoPendiente = dispositivo.comando.isNotEmpty()
@@ -638,22 +730,26 @@ fun ControlView(
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(
-                containerColor = if (dispositivo.alarmaActiva) {
-                    MaterialTheme.colorScheme.errorContainer
-                } else {
-                    MaterialTheme.colorScheme.surfaceVariant
+                containerColor = when {
+                    dispositivo.alarmaActiva -> MaterialTheme.colorScheme.errorContainer
+                    !estaConectado -> MaterialTheme.colorScheme.tertiaryContainer
+                    else -> MaterialTheme.colorScheme.surfaceVariant
                 }
             )
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Text(
-                    text = if (dispositivo.alarmaActiva) "ALARMA SONANDO" else "Pastillero en línea",
+                    text = when {
+                        dispositivo.alarmaActiva -> "ALARMA SONANDO"
+                        !estaConectado -> "Modo sin conexión (caché local)"
+                        else -> "Pastillero en línea"
+                    },
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
-                    color = if (dispositivo.alarmaActiva) {
-                        MaterialTheme.colorScheme.onErrorContainer
-                    } else {
-                        MaterialTheme.colorScheme.primary
+                    color = when {
+                        dispositivo.alarmaActiva -> MaterialTheme.colorScheme.onErrorContainer
+                        !estaConectado -> MaterialTheme.colorScheme.onTertiaryContainer
+                        else -> MaterialTheme.colorScheme.primary
                     }
                 )
                 Spacer(modifier = Modifier.height(8.dp))
@@ -677,7 +773,11 @@ fun ControlView(
             Spacer(modifier = Modifier.height(12.dp))
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             Text(
-                "Enviando comando al ESP32 (${dispositivo.comando})...",
+                if (estaConectado) {
+                    "Enviando comando al ESP32 (${dispositivo.comando})..."
+                } else {
+                    "Comando en cola local (${dispositivo.comando}). Se enviará al recuperar internet."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.padding(top = 4.dp)
@@ -689,12 +789,18 @@ fun ControlView(
         Button(
             onClick = {
                 aviso = ""
-                firebaseHelper.enviarComando("CONFIRM") { ok ->
-                    if (ok) {
-                        firebaseHelper.guardarLog("Confirmación enviada desde app por ${usuario.nombre}")
-                        aviso = "Confirmación enviada al pastillero."
-                    } else {
-                        aviso = "Error al enviar confirmación."
+                if (!estaConectado) {
+                    firebaseHelper.enviarComando("CONFIRM")
+                    firebaseHelper.guardarLog("Confirmación en cola offline por ${usuario.nombre}")
+                    aviso = "Sin conexión: confirmación guardada en caché local para sincronizar al volver internet."
+                } else {
+                    firebaseHelper.enviarComando("CONFIRM") { ok ->
+                        if (ok) {
+                            firebaseHelper.guardarLog("Confirmación enviada desde app por ${usuario.nombre}")
+                            aviso = "Confirmación enviada al pastillero."
+                        } else {
+                            aviso = "Error al enviar confirmación."
+                        }
                     }
                 }
             },
@@ -735,23 +841,35 @@ fun ControlView(
 
             OutlinedTextField(
                 value = medicamentoPrueba,
-                onValueChange = { medicamentoPrueba = it },
+                onValueChange = {
+                    medicamentoPrueba = it
+                    errorMedPrueba = ""
+                },
                 label = { Text("Medicamento para prueba manual") },
+                isError = errorMedPrueba.isNotEmpty(),
+                supportingText = if (errorMedPrueba.isNotEmpty()) {
+                    { Text(errorMedPrueba) }
+                } else null,
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
             Spacer(modifier = Modifier.height(8.dp))
             OutlinedButton(
                 onClick = {
-                    val med = medicamentoPrueba.trim().ifEmpty { "Prueba" }
+                    val errMed = ValidacionEntrada.validarMedicamento(medicamentoPrueba)
+                    if (errMed.isNotEmpty()) {
+                        errorMedPrueba = errMed
+                        return@OutlinedButton
+                    }
+                    val med = medicamentoPrueba.trim()
                     firebaseHelper.enviarComando("TEST:$med") { ok ->
                         aviso = if (ok) "Alarma de prueba enviada ($med)." else "Error enviando prueba."
                     }
                 },
-                enabled = !comandoPendiente,
+                enabled = !comandoPendiente && estaConectado,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Disparar Alarma de Prueba")
+                Text(if (estaConectado) "Disparar Alarma de Prueba" else "Prueba manual (requiere internet)")
             }
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -779,16 +897,17 @@ fun ControlView(
                     )
                     Text("1. Si el pastillero ya está conectado a otra red, reinicia su Wi-Fi:")
                     OutlinedButton(
+                        enabled = estaConectado,
                         onClick = {
                             firebaseHelper.enviarComando("RESET_WIFI")
                             aviso = "Comando RESET_WIFI enviado. Busca la red Pastillero-IoT-Config."
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("1. Activar modo configuración")
+                        Text(if (estaConectado) "1. Activar modo configuración" else "1. Activar modo configuración (sin red)")
                     }
 
-                    Text("2. Conecta tu celular a la red \"Pastillero-IoT-Config\":")
+                    Text("2. Conecta tu celular a la red \"Pastillero-IoT-Config\" (clave: Pastillero2026):")
                     OutlinedButton(
                         onClick = {
                             context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
@@ -991,7 +1110,10 @@ fun DialogoAlarma(
             ) {
                 OutlinedTextField(
                     value = medicamento,
-                    onValueChange = { medicamento = it },
+                    onValueChange = {
+                        medicamento = it
+                        errorForm = ""
+                    },
                     label = { Text("Medicamento (Ej: Omeprazol)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
@@ -1000,7 +1122,12 @@ fun DialogoAlarma(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = horaTxt,
-                        onValueChange = { if (it.length <= 2 && it.all { c -> c.isDigit() }) horaTxt = it },
+                        onValueChange = {
+                            if (it.length <= 2 && it.all { c -> c.isDigit() }) {
+                                horaTxt = it
+                                errorForm = ""
+                            }
+                        },
                         label = { Text("Hora (0-23)") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
@@ -1008,7 +1135,12 @@ fun DialogoAlarma(
                     )
                     OutlinedTextField(
                         value = minTxt,
-                        onValueChange = { if (it.length <= 2 && it.all { c -> c.isDigit() }) minTxt = it },
+                        onValueChange = {
+                            if (it.length <= 2 && it.all { c -> c.isDigit() }) {
+                                minTxt = it
+                                errorForm = ""
+                            }
+                        },
                         label = { Text("Min (0-59)") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
@@ -1018,7 +1150,12 @@ fun DialogoAlarma(
 
                 OutlinedTextField(
                     value = cadaHorasTxt,
-                    onValueChange = { if (it.length <= 2 && it.all { c -> c.isDigit() }) cadaHorasTxt = it },
+                    onValueChange = {
+                        if (it.length <= 2 && it.all { c -> c.isDigit() }) {
+                            cadaHorasTxt = it
+                            errorForm = ""
+                        }
+                    },
                     label = { Text("Repetir cada X horas (0 = 1 vez/día)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
@@ -1072,12 +1209,13 @@ fun DialogoAlarma(
         },
         confirmButton = {
             Button(onClick = {
+                val errMed = ValidacionEntrada.validarMedicamento(medicamento)
                 val h = horaTxt.toIntOrNull()
                 val m = minTxt.toIntOrNull()
                 val cadaH = cadaHorasTxt.toIntOrNull() ?: 0
 
-                if (medicamento.trim().isEmpty()) {
-                    errorForm = "Ingresa el nombre del medicamento."
+                if (errMed.isNotEmpty()) {
+                    errorForm = errMed
                 } else if (h == null || h !in 0..23 || m == null || m !in 0..59) {
                     errorForm = "Hora inválida (usa formato 24h, ej: 10 y 30)."
                 } else if (cadaH < 0 || cadaH > 24) {
@@ -1113,14 +1251,13 @@ fun DialogoAlarma(
 fun PacientesView(
     firebaseHelper: FirebaseHelper,
     listaUsuarios: List<UsuarioPerfil>,
-    mapaBloqueos: Map<String, Long>
+    cuentasBloqueadas: Set<String>,
+    estaConectado: Boolean
 ) {
     val context = LocalContext.current
     var mostrarCrear by remember { mutableStateOf(false) }
     var usuarioAEditar by remember { mutableStateOf<UsuarioPerfil?>(null) }
     var mensajeEstado by remember { mutableStateOf("") }
-
-    val ahora = System.currentTimeMillis()
 
     Scaffold(
         floatingActionButton = {
@@ -1153,8 +1290,7 @@ fun PacientesView(
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(listaUsuarios, key = { it.uid }) { usr ->
                     val hashEmail = CryptoHelper.sha256(usr.email)
-                    val bloqueadoHasta = mapaBloqueos[hashEmail] ?: 0L
-                    val estaBloqueado = bloqueadoHasta > ahora
+                    val estaBloqueado = cuentasBloqueadas.contains(hashEmail)
 
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -1246,7 +1382,6 @@ fun PacientesView(
         }
     }
 
-    // Diálogo para crear nueva cuenta de paciente (Opción B)
     if (mostrarCrear) {
         var nombre by remember { mutableStateOf("") }
         var usuarioCorto by remember { mutableStateOf("") }
@@ -1265,21 +1400,30 @@ fun PacientesView(
                 ) {
                     OutlinedTextField(
                         value = nombre,
-                        onValueChange = { nombre = it },
+                        onValueChange = {
+                            nombre = it
+                            errorCrear = ""
+                        },
                         label = { Text("Nombre completo") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = usuarioCorto,
-                        onValueChange = { usuarioCorto = it.replace(" ", "") },
+                        onValueChange = {
+                            usuarioCorto = it.replace(" ", "")
+                            errorCrear = ""
+                        },
                         label = { Text("Usuario corto (sin @, ej: donjuan)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = email,
-                        onValueChange = { email = it },
+                        onValueChange = {
+                            email = it
+                            errorCrear = ""
+                        },
                         label = { Text("Correo real (para recuperar clave)") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                         singleLine = true,
@@ -1287,7 +1431,10 @@ fun PacientesView(
                     )
                     OutlinedTextField(
                         value = pass,
-                        onValueChange = { pass = it },
+                        onValueChange = {
+                            pass = it
+                            errorCrear = ""
+                        },
                         label = { Text("Contraseña (mín. 6 caracteres)") },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
@@ -1302,6 +1449,21 @@ fun PacientesView(
                 Button(
                     enabled = !guardando,
                     onClick = {
+                        val err = ValidacionEntrada.validarNombre(nombre).ifEmpty {
+                            ValidacionEntrada.validarAlias(usuarioCorto)
+                        }.ifEmpty {
+                            ValidacionEntrada.validarCorreo(email)
+                        }.ifEmpty {
+                            ValidacionEntrada.validarPassword(pass)
+                        }
+                        if (err.isNotEmpty()) {
+                            errorCrear = err
+                            return@Button
+                        }
+                        if (!estaConectado || !RedHelper.hayInternet(context)) {
+                            errorCrear = "Sin conexión a internet. Se requiere conexión para crear cuentas."
+                            return@Button
+                        }
                         guardando = true
                         errorCrear = ""
                         firebaseHelper.crearPaciente(context, nombre, usuarioCorto, email, pass) { ok, msg ->
@@ -1326,12 +1488,12 @@ fun PacientesView(
         )
     }
 
-    // Diálogo para editar paciente, desbloquear o enviar enlace de recuperación
     usuarioAEditar?.let { usr ->
         var nombreEdit by remember { mutableStateOf(usr.nombre) }
         var activoEdit by remember { mutableStateOf(usr.activo) }
+        var errorEdit by remember { mutableStateOf("") }
         val hashEmail = CryptoHelper.sha256(usr.email)
-        val estaBloqueado = (mapaBloqueos[hashEmail] ?: 0L) > System.currentTimeMillis()
+        val estaBloqueado = cuentasBloqueadas.contains(hashEmail)
 
         AlertDialog(
             onDismissRequest = { usuarioAEditar = null },
@@ -1351,11 +1513,18 @@ fun PacientesView(
                     Text(usr.email, style = MaterialTheme.typography.bodySmall)
                     OutlinedTextField(
                         value = nombreEdit,
-                        onValueChange = { nombreEdit = it },
+                        onValueChange = {
+                            nombreEdit = it
+                            errorEdit = ""
+                        },
                         label = { Text("Nombre") },
+                        isError = errorEdit.isNotEmpty(),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (errorEdit.isNotEmpty()) {
+                        Text(errorEdit, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Switch(checked = activoEdit, onCheckedChange = { activoEdit = it })
                         Spacer(modifier = Modifier.width(8.dp))
@@ -1365,7 +1534,12 @@ fun PacientesView(
                     HorizontalDivider()
 
                     OutlinedButton(
+                        enabled = estaConectado,
                         onClick = {
+                            if (!RedHelper.hayInternet(context)) {
+                                errorEdit = "Sin conexión a internet para enviar el enlace."
+                                return@OutlinedButton
+                            }
                             firebaseHelper.enviarRecuperacionClave(usr.email) { _, msg ->
                                 mensajeEstado = msg
                                 usuarioAEditar = null
@@ -1373,7 +1547,7 @@ fun PacientesView(
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Enviar enlace para cambiar clave")
+                        Text(if (estaConectado) "Enviar enlace para cambiar clave" else "Cambiar clave (requiere internet)")
                     }
 
                     if (estaBloqueado) {
@@ -1397,11 +1571,14 @@ fun PacientesView(
             },
             confirmButton = {
                 Button(onClick = {
-                    if (nombreEdit.isNotBlank()) {
-                        firebaseHelper.actualizarPaciente(usr.uid, nombreEdit, activoEdit) {
-                            mensajeEstado = "Paciente actualizado."
-                            usuarioAEditar = null
-                        }
+                    val errNom = ValidacionEntrada.validarNombre(nombreEdit)
+                    if (errNom.isNotEmpty()) {
+                        errorEdit = errNom
+                        return@Button
+                    }
+                    firebaseHelper.actualizarPaciente(usr.uid, nombreEdit, activoEdit) {
+                        mensajeEstado = "Paciente actualizado."
+                        usuarioAEditar = null
                     }
                 }) {
                     Text("Guardar")

@@ -1,8 +1,15 @@
 package com.example.pastillero
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.util.Patterns
 import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.FirebaseTooManyRequestsException
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.FirebaseDatabase
@@ -39,10 +46,72 @@ data class EstadoDispositivo(
     val ultimoEvento: String = "Sin eventos registrados"
 )
 
+object RedHelper {
+    fun hayInternet(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val red = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(red) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && (
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                )
+    }
+}
+
+object ValidacionEntrada {
+    private val REGEX_ALIAS = Regex("^[a-z0-9._-]{3,20}$")
+
+    fun validarIdentificador(valor: String): String {
+        val limpio = valor.trim().lowercase()
+        if (limpio.isEmpty()) return "Ingresa tu usuario corto o correo electrónico."
+        if (limpio.contains(" ")) return "El usuario o correo no debe tener espacios."
+        return if (limpio.contains("@")) {
+            if (Patterns.EMAIL_ADDRESS.matcher(limpio).matches()) ""
+            else "Formato de correo electrónico inválido."
+        } else {
+            if (REGEX_ALIAS.matches(limpio)) ""
+            else "Usuario corto inválido (3 a 20 caracteres: letras, números, punto o guion)."
+        }
+    }
+
+    fun validarCorreo(valor: String): String {
+        val limpio = valor.trim().lowercase()
+        if (limpio.isEmpty()) return "Ingresa un correo electrónico."
+        if (!Patterns.EMAIL_ADDRESS.matcher(limpio).matches()) return "Formato de correo electrónico inválido."
+        return ""
+    }
+
+    fun validarAlias(valor: String): String {
+        val limpio = valor.trim().lowercase()
+        if (limpio.isEmpty()) return "Ingresa un usuario corto."
+        if (!REGEX_ALIAS.matches(limpio)) return "Usa 3 a 20 caracteres (letras, números, punto o guion, sin @)."
+        return ""
+    }
+
+    fun validarPassword(valor: String): String {
+        if (valor.isEmpty()) return "Ingresa tu contraseña."
+        if (valor.length < 6) return "La contraseña debe tener al menos 6 caracteres."
+        if (valor.contains(" ")) return "La contraseña no debe contener espacios."
+        return ""
+    }
+
+    fun validarNombre(valor: String): String {
+        if (valor.trim().length < 3) return "Ingresa un nombre válido (mínimo 3 caracteres)."
+        return ""
+    }
+
+    fun validarMedicamento(valor: String): String {
+        val limpio = valor.trim()
+        if (limpio.length < 2) return "Ingresa el nombre del medicamento (mínimo 2 caracteres)."
+        if (limpio.length > 32) return "El nombre del medicamento es demasiado largo."
+        return ""
+    }
+}
+
 class FirebaseHelper {
     companion object {
         const val MAX_INTENTOS_LOGIN = 3
-        const val BLOQUEO_MS = 5 * 60 * 1000L // 5 minutos
     }
 
     private val auth = FirebaseAuth.getInstance()
@@ -50,10 +119,17 @@ class FirebaseHelper {
     private val db = database.reference
 
     init {
-        // Caché local persistente para operar y sincronizar en modo offline
         db.child("dispositivo").keepSynced(true)
         db.child("historial").keepSynced(true)
         db.child("usuarios").keepSynced(true)
+    }
+
+    private fun traducirErrorAuth(e: Exception): String = when (e) {
+        is FirebaseNetworkException -> "Sin conexión con el servidor. Revisa tu red e intenta nuevamente."
+        is FirebaseTooManyRequestsException -> "Demasiados intentos en poco tiempo. Espera unos minutos."
+        is FirebaseAuthUserCollisionException -> "Ese correo electrónico ya se encuentra registrado."
+        is FirebaseAuthInvalidCredentialsException -> "Las credenciales ingresadas no son válidas."
+        else -> "No se pudo completar la operación. Verifica tus datos y conexión."
     }
 
     // --- 0. MONITOR DE CONEXIÓN EN TIEMPO REAL (.info/connected) ---
@@ -84,7 +160,6 @@ class FirebaseHelper {
             return
         }
 
-        // addListenerForSingleValueEvent usa caché local si el teléfono parte sin internet
         db.child("usuarios").child(user.uid)
             .addListenerForSingleValueEvent(object : ValueEventListener {
                 override fun onDataChange(snapshot: DataSnapshot) {
@@ -125,12 +200,18 @@ class FirebaseHelper {
     }
 
     fun login(identificador: String, pass: String, onResultado: (UsuarioPerfil?, String) -> Unit) {
-        val idLimpio = identificador.trim().lowercase()
-        if (idLimpio.isEmpty() || pass.isEmpty()) {
-            onResultado(null, "Completa tu usuario/correo y contraseña.")
+        val errId = ValidacionEntrada.validarIdentificador(identificador)
+        if (errId.isNotEmpty()) {
+            onResultado(null, errId)
+            return
+        }
+        val errPass = ValidacionEntrada.validarPassword(pass)
+        if (errPass.isNotEmpty()) {
+            onResultado(null, errPass)
             return
         }
 
+        val idLimpio = identificador.trim().lowercase()
         if (idLimpio.contains("@")) {
             ejecutarLoginConBloqueo(idLimpio, pass, idLimpio, onResultado)
         } else {
@@ -142,7 +223,6 @@ class FirebaseHelper {
                         val emailReal = CryptoHelper.descifrar(emailCifrado).trim().lowercase()
                         ejecutarLoginConBloqueo(emailReal, pass, idLimpio, onResultado)
                     } else {
-                        // Aplica igualmente bloqueo por 3 fallos sobre el alias inexistente
                         procesarFalloEnClaveHash(aliasHash, idLimpio) { msg ->
                             onResultado(null, msg)
                         }
@@ -165,27 +245,18 @@ class FirebaseHelper {
 
         refSeguridad.get()
             .addOnSuccessListener { snap ->
-                val ahora = System.currentTimeMillis()
-                val bloqueadoHasta = snap.child("bloqueado_hasta").getValue(Long::class.java) ?: 0L
+                val estaBloqueado = snap.child("bloqueado").getValue(Boolean::class.java) ?: false
+                val recuperacionPendiente = snap.child("recuperacion_pendiente").getValue(Boolean::class.java) ?: false
 
-                if (bloqueadoHasta > ahora) {
-                    val restanteSeg = ((bloqueadoHasta - ahora) / 1000L).coerceAtLeast(1L)
-                    val mins = restanteSeg / 60
-                    val segs = restanteSeg % 60
-                    val tiempoTxt = if (mins > 0) "${mins}m ${segs}s" else "${segs}s"
+                if (estaBloqueado && !recuperacionPendiente) {
                     onResultado(
                         null,
-                        "Cuenta bloqueada temporalmente. Intenta en $tiempoTxt o pide ayuda al administrador."
+                        "Cuenta bloqueada definitivamente tras $MAX_INTENTOS_LOGIN intentos fallidos. Desbloquéala recuperando tu contraseña por correo o contactando al administrador."
                     )
                     return@addOnSuccessListener
                 }
 
-                // Si ya expiró un bloqueo previo, reinicia el conteo a 0
-                val intentosPrevios = if (bloqueadoHasta in 1..ahora) {
-                    0
-                } else {
-                    snap.child("intentos").value?.toString()?.toIntOrNull() ?: 0
-                }
+                val intentosPrevios = snap.child("intentos").value?.toString()?.toIntOrNull() ?: 0
 
                 auth.signInWithEmailAndPassword(email, pass)
                     .addOnSuccessListener { result ->
@@ -210,8 +281,10 @@ class FirebaseHelper {
                                     return@addOnSuccessListener
                                 }
 
-                                // Login válido: limpia cualquier contador de fallos en Firebase
                                 refSeguridad.removeValue()
+                                if (estaBloqueado) {
+                                    guardarLog("Cuenta desbloqueada tras recuperación por correo: $etiquetaLog")
+                                }
 
                                 val perfil = UsuarioPerfil(
                                     uid = uid,
@@ -229,14 +302,28 @@ class FirebaseHelper {
                                 )
                                 onResultado(perfil, "")
                             }
-                            .addOnFailureListener { e ->
+                            .addOnFailureListener {
                                 auth.signOut()
-                                onResultado(null, "Error al leer perfil: ${e.message}")
+                                onResultado(null, "No se pudo leer el perfil del usuario. Revisa tu conexión.")
                             }
                     }
-                    .addOnFailureListener {
-                        registrarFalloLogin(claveHash, intentosPrevios, etiquetaLog) { msg ->
-                            onResultado(null, msg)
+                    .addOnFailureListener { e ->
+                        if (e is FirebaseNetworkException || e is FirebaseTooManyRequestsException) {
+                            onResultado(null, traducirErrorAuth(e))
+                            return@addOnFailureListener
+                        }
+                        if (estaBloqueado) {
+                            refSeguridad.child("recuperacion_pendiente").setValue(false)
+                            refSeguridad.child("ultimo_intento").setValue(System.currentTimeMillis())
+                            guardarLog("Intento fallido tras recuperación (cuenta permanece bloqueada): $etiquetaLog")
+                            onResultado(
+                                null,
+                                "Contraseña incorrecta. La cuenta sigue bloqueada; cambia tu clave desde el enlace del correo o pide desbloqueo al administrador."
+                            )
+                        } else {
+                            registrarFalloLogin(claveHash, intentosPrevios, etiquetaLog) { msg ->
+                                onResultado(null, msg)
+                            }
                         }
                     }
             }
@@ -253,25 +340,16 @@ class FirebaseHelper {
         val refSeguridad = db.child("login_seguridad").child(claveHash)
         refSeguridad.get()
             .addOnSuccessListener { snap ->
-                val ahora = System.currentTimeMillis()
-                val bloqueadoHasta = snap.child("bloqueado_hasta").getValue(Long::class.java) ?: 0L
-                if (bloqueadoHasta > ahora) {
-                    val restanteSeg = ((bloqueadoHasta - ahora) / 1000L).coerceAtLeast(1L)
-                    val mins = restanteSeg / 60
-                    val segs = restanteSeg % 60
-                    val tiempoTxt = if (mins > 0) "${mins}m ${segs}s" else "${segs}s"
-                    onMensaje("Acceso bloqueado temporalmente. Intenta en $tiempoTxt.")
+                val estaBloqueado = snap.child("bloqueado").getValue(Boolean::class.java) ?: false
+                if (estaBloqueado) {
+                    onMensaje("Acceso bloqueado definitivamente tras $MAX_INTENTOS_LOGIN intentos fallidos. Contacta al administrador.")
                 } else {
-                    val prev = if (bloqueadoHasta in 1..ahora) {
-                        0
-                    } else {
-                        snap.child("intentos").value?.toString()?.toIntOrNull() ?: 0
-                    }
+                    val prev = snap.child("intentos").value?.toString()?.toIntOrNull() ?: 0
                     registrarFalloLogin(claveHash, prev, etiquetaLog, onMensaje)
                 }
             }
             .addOnFailureListener {
-                onMensaje("Usuario o contraseña incorrectos.")
+                onMensaje("No se pudo verificar la cuenta. Revisa tu conexión.")
             }
     }
 
@@ -288,16 +366,18 @@ class FirebaseHelper {
         if (nuevosIntentos >= MAX_INTENTOS_LOGIN) {
             val datos = mapOf(
                 "intentos" to nuevosIntentos,
-                "bloqueado_hasta" to (ahora + BLOQUEO_MS),
+                "bloqueado" to true,
+                "recuperacion_pendiente" to false,
                 "ultimo_intento" to ahora
             )
             refSeguridad.setValue(datos)
-            guardarLog("Cuenta bloqueada 5 min (3 intentos fallidos): $etiquetaLog")
-            onMensaje("Cuenta bloqueada por 5 minutos tras 3 intentos fallidos. Espera o pide desbloqueo al administrador.")
+            guardarLog("Cuenta bloqueada definitivamente ($MAX_INTENTOS_LOGIN intentos fallidos): $etiquetaLog")
+            onMensaje("Cuenta bloqueada definitivamente tras $MAX_INTENTOS_LOGIN intentos fallidos. Desbloquéala recuperando tu contraseña por correo o contactando al administrador.")
         } else {
             val datos = mapOf(
                 "intentos" to nuevosIntentos,
-                "bloqueado_hasta" to 0L,
+                "bloqueado" to false,
+                "recuperacion_pendiente" to false,
                 "ultimo_intento" to ahora
             )
             refSeguridad.setValue(datos)
@@ -310,23 +390,30 @@ class FirebaseHelper {
         identificador: String,
         onResultado: (Boolean, String) -> Unit
     ) {
-        val idLimpio = identificador.trim().lowercase()
-        if (idLimpio.isEmpty()) {
-            onResultado(false, "Ingresa tu usuario corto o correo electrónico.")
+        val errId = ValidacionEntrada.validarIdentificador(identificador)
+        if (errId.isNotEmpty()) {
+            onResultado(false, errId)
             return
         }
 
+        val idLimpio = identificador.trim().lowercase()
         val enviarAEmail: (String) -> Unit = { correoDestino ->
             auth.sendPasswordResetEmail(correoDestino)
                 .addOnSuccessListener {
-                    guardarLog("Solicitud de recuperación de contraseña: $idLimpio")
+                    val refSeguridad = db.child("login_seguridad").child(CryptoHelper.sha256(correoDestino))
+                    refSeguridad.get().addOnSuccessListener { snap ->
+                        if (snap.child("bloqueado").getValue(Boolean::class.java) == true) {
+                            refSeguridad.child("recuperacion_pendiente").setValue(true)
+                        }
+                    }
+                    guardarLog("Solicitud de recuperación y desbloqueo por correo: $idLimpio")
                     onResultado(
                         true,
-                        "Enlace de recuperación enviado al correo registrado. Revisa también la carpeta de spam."
+                        "Enlace enviado al correo registrado. Cambia tu contraseña e inicia sesión para desbloquear tu cuenta."
                     )
                 }
                 .addOnFailureListener { e ->
-                    onResultado(false, e.localizedMessage ?: "No se pudo enviar el correo de recuperación.")
+                    onResultado(false, traducirErrorAuth(e))
                 }
         }
 
@@ -349,18 +436,18 @@ class FirebaseHelper {
         }
     }
 
-    fun escucharBloqueos(onCambio: (Map<String, Long>) -> Unit): ValueEventListener {
+    fun escucharBloqueos(onCambio: (Set<String>) -> Unit): ValueEventListener {
         val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
-                val mapa = mutableMapOf<String, Long>()
+                val bloqueadas = mutableSetOf<String>()
                 for (item in snapshot.children) {
                     val hash = item.key ?: continue
-                    val hasta = item.child("bloqueado_hasta").getValue(Long::class.java) ?: 0L
-                    if (hasta > 0L) {
-                        mapa[hash] = hasta
+                    val bloqueado = item.child("bloqueado").getValue(Boolean::class.java) ?: false
+                    if (bloqueado) {
+                        bloqueadas.add(hash)
                     }
                 }
-                onCambio(mapa)
+                onCambio(bloqueadas)
             }
 
             override fun onCancelled(error: DatabaseError) {
@@ -392,7 +479,7 @@ class FirebaseHelper {
         auth.signOut()
     }
 
-    // --- 2. CRUD DE PACIENTES (OPCIÓN B: USUARIO CORTO + CORREO REAL CIFRADO) ---
+    // --- 2. CRUD DE PACIENTES ---
     fun crearPaciente(
         context: Context,
         nombre: String,
@@ -401,28 +488,23 @@ class FirebaseHelper {
         pass: String,
         onResultado: (Boolean, String) -> Unit
     ) {
+        val err = ValidacionEntrada.validarNombre(nombre).ifEmpty {
+            ValidacionEntrada.validarAlias(usuarioCorto)
+        }.ifEmpty {
+            ValidacionEntrada.validarCorreo(email)
+        }.ifEmpty {
+            ValidacionEntrada.validarPassword(pass)
+        }
+        if (err.isNotEmpty()) {
+            onResultado(false, err)
+            return
+        }
+
         val nombreLimpio = nombre.trim()
         val aliasLimpio = usuarioCorto.trim().lowercase()
         val correoLimpio = email.trim().lowercase()
-
-        if (nombreLimpio.isEmpty()) {
-            onResultado(false, "Ingresa el nombre completo del paciente.")
-            return
-        }
-        if (!Regex("^[a-z0-9._-]{3,20}$").matches(aliasLimpio)) {
-            onResultado(false, "El usuario corto debe tener entre 3 y 20 caracteres (solo letras, números, punto o guion, sin espacios ni @).")
-            return
-        }
-        if (!correoLimpio.contains("@") || !correoLimpio.contains(".")) {
-            onResultado(false, "Ingresa un correo real válido (puede ser del paciente o de un familiar).")
-            return
-        }
-        if (pass.length < 6) {
-            onResultado(false, "La contraseña debe tener al menos 6 caracteres.")
-            return
-        }
-
         val aliasHash = CryptoHelper.sha256(aliasLimpio)
+
         db.child("alias_login").child(aliasHash).get()
             .addOnSuccessListener { aliasSnap ->
                 if (aliasSnap.exists()) {
@@ -463,17 +545,16 @@ class FirebaseHelper {
 
                         db.child("usuarios").child(nuevoUid).setValue(datosUsuario)
                             .addOnSuccessListener {
-                                // Índice seguro: hash del usuario corto -> correo cifrado AES-256-GCM
                                 db.child("alias_login").child(aliasHash).setValue(emailCifrado)
                                 guardarLog("Admin creó paciente: $nombreLimpio (usuario: $aliasLimpio)")
                                 onResultado(true, "Paciente creado. Puede entrar escribiendo \"$aliasLimpio\".")
                             }
-                            .addOnFailureListener { e ->
-                                onResultado(false, "Usuario creado en Auth pero falló RTDB: ${e.message}")
+                            .addOnFailureListener {
+                                onResultado(false, "No se pudo guardar el perfil del paciente en la base de datos.")
                             }
                     }
                     .addOnFailureListener { e ->
-                        onResultado(false, e.localizedMessage ?: "No se pudo crear la cuenta.")
+                        onResultado(false, traducirErrorAuth(e))
                     }
             }
             .addOnFailureListener {
@@ -575,7 +656,6 @@ class FirebaseHelper {
         val refAlarmas = db.child("dispositivo").child("alarmas")
         val clave = if (alarma.id.isBlank()) refAlarmas.push().key ?: return else alarma.id
 
-        // Los 4 campos operacionales quedan limpios para el ESP32; el dato personal va cifrado AES-256-GCM
         val medLimpio = alarma.medicamento.trim().replace("\"", "").replace("{", "").replace("}", "")
         val pacNombreCifrado = CryptoHelper.cifrar(alarma.pacienteNombre.trim())
 
@@ -681,7 +761,7 @@ class FirebaseHelper {
         db.child("historial").removeEventListener(listener)
     }
 
-    // --- 0.5 CONFIGURACIÓN INICIAL (PRIMER ADMINISTRADOR) ---
+    // --- 6. CONFIGURACIÓN INICIAL (PRIMER ADMINISTRADOR) ---
     fun escucharAdminConfigurado(onCambio: (Boolean) -> Unit): ValueEventListener {
         val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
@@ -707,23 +787,19 @@ class FirebaseHelper {
         pass: String,
         onResultado: (UsuarioPerfil?, String) -> Unit
     ) {
+        val err = ValidacionEntrada.validarNombre(nombre).ifEmpty {
+            ValidacionEntrada.validarCorreo(email)
+        }.ifEmpty {
+            ValidacionEntrada.validarPassword(pass)
+        }
+        if (err.isNotEmpty()) {
+            onResultado(null, err)
+            return
+        }
+
         val nombreLimpio = nombre.trim()
         val correoLimpio = email.trim().lowercase()
 
-        if (nombreLimpio.isEmpty()) {
-            onResultado(null, "Ingresa tu nombre completo.")
-            return
-        }
-        if (!correoLimpio.contains("@") || !correoLimpio.contains(".")) {
-            onResultado(null, "Ingresa un correo electrónico válido.")
-            return
-        }
-        if (pass.length < 6) {
-            onResultado(null, "La contraseña debe tener al menos 6 caracteres.")
-            return
-        }
-
-        // Verifica que el pastillero siga libre antes de crear el usuario en Auth
         db.child("sistema").child("admin_configurado").get()
             .addOnSuccessListener { snap ->
                 val yaConfigurado = snap.getValue(Boolean::class.java) ?: false
@@ -747,10 +823,8 @@ class FirebaseHelper {
                             "activo" to true
                         )
 
-                        // 1) Crea el perfil admin mientras admin_configurado aún es false
                         db.child("usuarios").child(nuevoUid).setValue(datosAdmin)
                             .addOnSuccessListener {
-                                // 2) Sella el pastillero para que el botón de registro no vuelva a aparecer
                                 db.child("sistema").child("admin_configurado").setValue(true)
                                     .addOnSuccessListener {
                                         guardarLog("Configuración inicial: Administrador registrado ($nombreLimpio)")
@@ -764,18 +838,18 @@ class FirebaseHelper {
                                         )
                                         onResultado(perfil, "")
                                     }
-                                    .addOnFailureListener { e ->
+                                    .addOnFailureListener {
                                         auth.signOut()
-                                        onResultado(null, "Error al sellar configuración inicial: ${e.message}")
+                                        onResultado(null, "Error al completar la configuración inicial.")
                                     }
                             }
-                            .addOnFailureListener { e ->
+                            .addOnFailureListener {
                                 auth.signOut()
-                                onResultado(null, "Error al guardar perfil de administrador: ${e.message}")
+                                onResultado(null, "Error al guardar el perfil de administrador.")
                             }
                     }
                     .addOnFailureListener { e ->
-                        onResultado(null, e.localizedMessage ?: "No se pudo crear la cuenta.")
+                        onResultado(null, traducirErrorAuth(e))
                     }
             }
             .addOnFailureListener {

@@ -1,8 +1,18 @@
+import java.util.Properties
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     id("com.google.gms.google-services")
 }
+
+val localProps = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
+    }
+}
+val cryptoKey = localProps.getProperty("PASTILLERO_CRYPTO_KEY", "").replace("\"", "\\\"")
+val cryptoSalt = localProps.getProperty("PASTILLERO_CRYPTO_SALT", "PastilleroIoT_Salt_2026").replace("\"", "\\\"")
 
 android {
     namespace = "com.example.pastillero"
@@ -16,6 +26,9 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "1.0"
+
+        buildConfigField("String", "CRYPTO_KEY", "\"$cryptoKey\"")
+        buildConfigField("String", "CRYPTO_SALT", "\"$cryptoSalt\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -34,6 +47,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
@@ -58,5 +72,4 @@ dependencies {
     androidTestImplementation(libs.androidx.junit)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     debugImplementation(libs.androidx.compose.ui.tooling)
-
 }

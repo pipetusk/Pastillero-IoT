@@ -1,7 +1,6 @@
 *.iml
-.gradle/
-.kotlin/
-local.properties
+.gradle
+/local.properties
 /.idea/caches
 /.idea/libraries
 /.idea/modules.xml
@@ -9,9 +8,8 @@ local.properties
 /.idea/navEditor.xml
 /.idea/assetWizardSettings.xml
 .DS_Store
-build/
+/build
 /captures
 .externalNativeBuild
 .cxx
-*.jks
-*.keystore
+local.properties
